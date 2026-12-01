@@ -1,19 +1,27 @@
+import os
 import pandas as pd
 import numpy as np
 from sklearn.model_selection import train_test_split, cross_val_score, GridSearchCV
 from sklearn.linear_model import Ridge
+from sklearn.ensemble import IsolationForest
 from sklearn.preprocessing import StandardScaler, LabelEncoder
 from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
 import joblib
 import warnings
+from security import generate_manifest, REQUIRED_MODEL_FILES
 warnings.filterwarnings('ignore')
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, 'data')
+MODEL_DIR = os.path.abspath(os.path.join(BASE_DIR, '..', 'model'))
+os.makedirs(MODEL_DIR, exist_ok=True)
 
 print("="*60)
 print("Loading Ames Housing Dataset...")
 print("="*60)
 
-train_df = pd.read_csv('data/train.csv')
-test_df = pd.read_csv('data/test.csv')
+train_df = pd.read_csv(os.path.join(DATA_DIR, 'train.csv'))
+test_df = pd.read_csv(os.path.join(DATA_DIR, 'test.csv'))
 
 print(f"Training data: {train_df.shape[0]} rows, {train_df.shape[1]} columns")
 print(f"Test data: {test_df.shape[0]} rows, {test_df.shape[1]} columns")
@@ -98,7 +106,7 @@ for col in numeric_cols:
     if X_train_processed[col].isnull().any():
         median_val = X_train_processed[col].median()
         numeric_medians[col] = median_val
-        X_train_processed[col].fillna(median_val, inplace=True)
+        X_train_processed[col] = X_train_processed[col].fillna(median_val)
         print(f"  {col}: filled with median ({median_val:.2f})")
     else:
         numeric_medians[col] = X_train_processed[col].median()
@@ -109,7 +117,7 @@ for col in categorical_cols:
     if X_train_processed[col].isnull().any():
         mode_val = X_train_processed[col].mode()[0]
         categorical_modes[col] = mode_val
-        X_train_processed[col].fillna(mode_val, inplace=True)
+        X_train_processed[col] = X_train_processed[col].fillna(mode_val)
         print(f"  {col}: filled with mode ({mode_val})")
     else:
         categorical_modes[col] = X_train_processed[col].mode()[0]
@@ -117,12 +125,12 @@ for col in categorical_cols:
 print("\nApplying same imputation to test data...")
 for col in numeric_cols:
     if col in X_test_processed.columns and X_test_processed[col].isnull().any():
-        X_test_processed[col].fillna(numeric_medians[col], inplace=True)
+        X_test_processed[col] = X_test_processed[col].fillna(numeric_medians[col])
         print(f"  {col}: filled with median ({numeric_medians[col]:.2f})")
 
 for col in categorical_cols:
     if col in X_test_processed.columns and X_test_processed[col].isnull().any():
-        X_test_processed[col].fillna(categorical_modes[col], inplace=True)
+        X_test_processed[col] = X_test_processed[col].fillna(categorical_modes[col])
         print(f"  {col}: filled with mode ({categorical_modes[col]})")
 
 print(f"\nRemaining missing values in training: {X_train_processed.isnull().sum().sum()}")
@@ -250,8 +258,9 @@ print(f"\nGenerated {len(submission)} predictions for test data")
 print("\nSample predictions (first 10):")
 print(submission.head(10).to_string(index=False))
 
-submission.to_csv('data/submission.csv', index=False)
-print("\n✅ Submission file saved as 'data/submission.csv'")
+submission_path = os.path.join(DATA_DIR, 'submission.csv')
+submission.to_csv(submission_path, index=False)
+print(f"\n✅ Submission file saved as '{submission_path}'")
 
 print("\n" + "="*60)
 print("STEP 8: Feature Importance Analysis")
@@ -272,18 +281,25 @@ print("\nTop 5 Negative Influences (decrease price):")
 print(coefficients[coefficients['coefficient'] < 0].head(5).to_string(index=False))
 
 print("\n" + "="*60)
-print("STEP 9: Saving Model and Preprocessors")
+print("STEP 9: Training Anomaly Detector & Saving Signed Artifacts")
 print("="*60)
 
-joblib.dump(final_model, '../model/ridge_model.pkl')
-joblib.dump(scaler, '../model/scaler.pkl')
-joblib.dump(label_encoders, '../model/label_encoders.pkl')
+anomaly_detector = IsolationForest(
+    n_estimators=150,
+    contamination=0.03,
+    random_state=42
+)
+anomaly_detector.fit(X_train_scaled)
+
+joblib.dump(final_model, os.path.join(MODEL_DIR, 'ridge_model.pkl'))
+joblib.dump(scaler, os.path.join(MODEL_DIR, 'scaler.pkl'))
+joblib.dump(label_encoders, os.path.join(MODEL_DIR, 'label_encoders.pkl'))
 
 imputation_values = {
     'numeric_medians': numeric_medians,
     'categorical_modes': categorical_modes
 }
-joblib.dump(imputation_values, '../model/imputation_values.pkl')
+joblib.dump(imputation_values, os.path.join(MODEL_DIR, 'imputation_values.pkl'))
 
 feature_info = {
     'features': key_features,
@@ -291,13 +307,18 @@ feature_info = {
     'categorical_cols': categorical_cols,
     'all_features': X_train_encoded.columns.tolist()
 }
-joblib.dump(feature_info, '../model/feature_info.pkl')
+joblib.dump(feature_info, os.path.join(MODEL_DIR, 'feature_info.pkl'))
+joblib.dump(anomaly_detector, os.path.join(MODEL_DIR, 'anomaly_detector.pkl'))
 
-print("✓ Ridge model saved as '../model/ridge_model.pkl'")
-print("✓ Scaler saved as '../model/scaler.pkl'")
-print("✓ Label encoders saved as '../model/label_encoders.pkl'")
-print("✓ Imputation values saved as '../model/imputation_values.pkl'")
-print("✓ Feature info saved as '../model/feature_info.pkl'")
+manifest_path = generate_manifest(MODEL_DIR, REQUIRED_MODEL_FILES)
+
+print("✓ Ridge model saved")
+print("✓ Scaler saved")
+print("✓ Label encoders saved")
+print("✓ Imputation values saved")
+print("✓ Feature info saved")
+print("✓ IsolationForest anomaly detector saved")
+print(f"✓ Cryptographic SHA-256 manifest saved as '{manifest_path}'")
 
 print("\n" + "="*60)
 print("STEP 10: Error Analysis")

@@ -1,4 +1,17 @@
 // Global variables
+const STATIC_DEV_PORTS = ['8000', '5500', '3000', '5173'];
+const API_BASE = window.location.protocol === 'file:'
+    ? 'http://127.0.0.1:5000'
+    : (STATIC_DEV_PORTS.includes(window.location.port)
+        ? `${window.location.protocol}//${window.location.hostname || '127.0.0.1'}:5000`
+        : window.location.origin);
+
+if (typeof Chart !== 'undefined') {
+    Chart.defaults.color = '#d4d4d4';
+    Chart.defaults.borderColor = 'rgba(255, 255, 255, 0.1)';
+    Chart.defaults.font.family = "'IBM Plex Mono', monospace";
+}
+
 let charts = {};
 let plotlyChart = null;
 let distributionChart = null;
@@ -12,13 +25,21 @@ function switchTab(tabName) {
     });
     document.querySelectorAll('.tab-btn').forEach(btn => {
         btn.classList.remove('active');
+        if ((btn.getAttribute('onclick') || '').includes(`'${tabName}'`)) {
+            btn.classList.add('active');
+        }
     });
     document.getElementById(`${tabName}-tab`).classList.add('active');
-    event.target.classList.add('active');
 
     if (tabName === 'home') {
         setTimeout(() => {
             loadHomeStats();
+        }, 100);
+    }
+
+    if (tabName === 'predictor' || tabName === 'security') {
+        setTimeout(() => {
+            refreshSecurityStatus();
         }, 100);
     }
 
@@ -57,7 +78,7 @@ function switchTab(tabName) {
 // ==================== HOME PAGE FUNCTIONS ====================
 async function loadHomeStats() {
     try {
-        const response = await fetch('http://localhost:5000/api/statistics');
+        const response = await fetch(`${API_BASE}/api/statistics`);
         const data = await response.json();
         
         const avgPriceElement = document.getElementById('home-avg-price');
@@ -156,7 +177,7 @@ async function render2DScatter() {
     const colorFeature = document.getElementById('colorBy_2d').value;
 
     try {
-        const response = await fetch(`http://localhost:5000/api/scatter-data?x=${xFeature}&color=${colorFeature}`);
+        const response = await fetch(`${API_BASE}/api/scatter-data?x=${xFeature}&color=${colorFeature}`);
         const data = await response.json();
 
         const trace = {
@@ -182,21 +203,22 @@ async function render2DScatter() {
         const layout = {
             title: {
                 text: `${xFeature.replace(/([A-Z])/g, ' $1').trim()} vs Sale Price`,
-                font: { size: 16 }
+                font: { size: 16, color: '#f5f5f5', family: 'Space Grotesk, sans-serif' }
             },
+            font: { color: '#bdbdbd', family: 'IBM Plex Mono, monospace' },
             xaxis: {
                 title: xFeature.replace(/([A-Z])/g, ' $1').trim(),
-                gridcolor: '#e0e0e0'
+                gridcolor: 'rgba(255, 255, 255, 0.08)'
             },
             yaxis: {
                 title: 'Sale Price ($)',
                 tickformat: '$,.0f',
-                gridcolor: '#e0e0e0'
+                gridcolor: 'rgba(255, 255, 255, 0.08)'
             },
             height: 600,
             margin: { l: 70, r: 70, t: 60, b: 50 },
-            plot_bgcolor: '#fafafa',
-            paper_bgcolor: '#ffffff',
+            plot_bgcolor: 'rgba(12, 12, 12, 0.72)',
+            paper_bgcolor: 'rgba(0, 0, 0, 0)',
             hovermode: 'closest'
         };
 
@@ -212,7 +234,7 @@ async function render3DScatter() {
     const yFeature = document.getElementById('axisY_3d').value;
 
     try {
-        const response = await fetch(`http://localhost:5000/api/3d-scatter-data?x=${xFeature}&y=${yFeature}`);
+        const response = await fetch(`${API_BASE}/api/3d-scatter-data?x=${xFeature}&y=${yFeature}`);
         const data = await response.json();
 
         const trace = {
@@ -239,17 +261,18 @@ async function render3DScatter() {
         const layout = {
             title: {
                 text: `3D: ${xFeature.replace(/([A-Z])/g, ' $1').trim()} vs ${yFeature.replace(/([A-Z])/g, ' $1').trim()} vs Price`,
-                font: { size: 16 }
+                font: { size: 16, color: '#f5f5f5', family: 'Space Grotesk, sans-serif' }
             },
+            font: { color: '#bdbdbd', family: 'IBM Plex Mono, monospace' },
             scene: {
-                xaxis: { title: xFeature.replace(/([A-Z])/g, ' $1').trim() },
-                yaxis: { title: yFeature.replace(/([A-Z])/g, ' $1').trim() },
-                zaxis: { title: 'Sale Price ($)', tickformat: '$,.0f' },
+                xaxis: { title: xFeature.replace(/([A-Z])/g, ' $1').trim(), gridcolor: 'rgba(255, 255, 255, 0.1)' },
+                yaxis: { title: yFeature.replace(/([A-Z])/g, ' $1').trim(), gridcolor: 'rgba(255, 255, 255, 0.1)' },
+                zaxis: { title: 'Sale Price ($)', tickformat: '$,.0f', gridcolor: 'rgba(255, 255, 255, 0.1)' },
                 camera: { eye: { x: 1.5, y: 1.5, z: 1.5 } }
             },
             height: 600,
             margin: { l: 0, r: 0, b: 0, t: 60 },
-            paper_bgcolor: '#ffffff'
+            paper_bgcolor: 'rgba(0, 0, 0, 0)'
         };
 
         Plotly.newPlot('plotlyChart', [trace], layout);
@@ -276,7 +299,7 @@ function showChartError() {
 // ==================== STATISTICS & CHARTS ====================
 async function loadStatistics() {
     try {
-        const response = await fetch('http://localhost:5000/api/statistics');
+        const response = await fetch(`${API_BASE}/api/statistics`);
         const data = await response.json();
 
         const avgPrice = document.getElementById('avg-price');
@@ -295,7 +318,7 @@ async function loadStatistics() {
 
 async function loadNeighborhoodChart() {
     try {
-        const response = await fetch('http://localhost:5000/api/price-by-neighborhood');
+        const response = await fetch(`${API_BASE}/api/price-by-neighborhood`);
         const data = await response.json();
 
         const ctx = document.getElementById('neighborhoodChart')?.getContext('2d');
@@ -339,7 +362,7 @@ async function loadNeighborhoodChart() {
 
 async function loadYearTrendChart() {
     try {
-        const response = await fetch('http://localhost:5000/api/price-over-time');
+        const response = await fetch(`${API_BASE}/api/price-over-time`);
         const data = await response.json();
 
         const ctx = document.getElementById('yearTrendChart')?.getContext('2d');
@@ -392,7 +415,7 @@ async function loadYearTrendChart() {
 
 async function loadQualityChart() {
     try {
-        const response = await fetch('http://localhost:5000/api/price-by-quality');
+        const response = await fetch(`${API_BASE}/api/price-by-quality`);
         const data = await response.json();
 
         const ctx = document.getElementById('qualityChart')?.getContext('2d');
@@ -460,7 +483,7 @@ async function loadQualityChart() {
 
 async function loadFeatureImportance() {
     try {
-        const response = await fetch('http://localhost:5000/api/feature-importance');
+        const response = await fetch(`${API_BASE}/api/feature-importance`);
         const data = await response.json();
 
         const ctx = document.getElementById('featureImportanceChart')?.getContext('2d');
@@ -500,7 +523,7 @@ async function loadFeatureImportance() {
 // ==================== CORRELATION FUNCTIONS ====================
 async function updateHeatmap() {
     try {
-        const response = await fetch('http://localhost:5000/api/correlation-matrix');
+        const response = await fetch(`${API_BASE}/api/correlation-matrix`);
         const data = await response.json();
 
         const featureCount = document.getElementById('featureCount')?.value || '10';
@@ -534,11 +557,14 @@ async function updateHeatmap() {
         };
 
         const layout = {
-            title: 'Feature Correlation Matrix',
+            title: { text: 'Feature Correlation Matrix', font: { color: '#f5f5f5', family: 'Space Grotesk, sans-serif' } },
+            font: { color: '#bdbdbd', family: 'IBM Plex Mono, monospace' },
             xaxis: { title: 'Features', tickangle: -45, tickfont: { size: 10 } },
             yaxis: { title: 'Features', tickfont: { size: 10 } },
             height: 800,
-            margin: { l: 120, r: 20, t: 60, b: 120 }
+            margin: { l: 120, r: 20, t: 60, b: 120 },
+            paper_bgcolor: 'rgba(0, 0, 0, 0)',
+            plot_bgcolor: 'rgba(12, 12, 12, 0.72)'
         };
 
         Plotly.newPlot('correlationHeatmap', [heatmapTrace], layout);
@@ -549,7 +575,7 @@ async function updateHeatmap() {
 
 async function loadCorrelationTable() {
     try {
-        const response = await fetch('http://localhost:5000/api/feature-correlation');
+        const response = await fetch(`${API_BASE}/api/feature-correlation`);
         const data = await response.json();
 
         let html = '<table class="data-table"><thead>32<th>Feature</th>';
@@ -591,7 +617,7 @@ function changeDistributionView(view) {
 
 async function loadPriceDistribution() {
     try {
-        const response = await fetch('http://localhost:5000/api/price-distribution');
+        const response = await fetch(`${API_BASE}/api/price-distribution`);
         const data = await response.json();
         
         const container = document.getElementById('priceDistributionContainer');
@@ -677,18 +703,20 @@ async function loadPriceDistribution() {
                 text: currentDistributionView === 'histogram' ? 'House Price Distribution' :
                        currentDistributionView === 'density' ? 'Price Density Distribution' :
                        'Cumulative Price Distribution',
-                font: { size: 14 }
+                font: { size: 14, color: '#f5f5f5', family: 'Space Grotesk, sans-serif' }
             },
-            xaxis: { title: 'Sale Price ($)', tickformat: '$,.0f' },
+            font: { color: '#bdbdbd', family: 'IBM Plex Mono, monospace' },
+            xaxis: { title: 'Sale Price ($)', tickformat: '$,.0f', gridcolor: 'rgba(255, 255, 255, 0.08)' },
             yaxis: {
                 title: currentDistributionView === 'histogram' ? 'Number of Houses' :
                        currentDistributionView === 'density' ? 'Density (per million $)' :
-                       'Cumulative Percentage (%)'
+                       'Cumulative Percentage (%)',
+                gridcolor: 'rgba(255, 255, 255, 0.08)'
             },
             height: 450,
             margin: { l: 70, r: 50, t: 60, b: 50 },
-            plot_bgcolor: '#fafafa',
-            paper_bgcolor: '#ffffff',
+            plot_bgcolor: 'rgba(12, 12, 12, 0.72)',
+            paper_bgcolor: 'rgba(0, 0, 0, 0)',
             bargap: 0.05,
             showlegend: false
         };
@@ -726,7 +754,7 @@ async function updateBoxplot() {
         const sortBy = document.getElementById('boxplotSortBy')?.value || 'price';
         const topN = parseInt(document.getElementById('boxplotTopN')?.value || '10');
         
-        const response = await fetch('http://localhost:5000/api/boxplot-data?feature=Neighborhood');
+        const response = await fetch(`${API_BASE}/api/boxplot-data?feature=Neighborhood`);
         const data = await response.json();
         
         const boxplotContainer = document.getElementById('boxplotChart');
@@ -766,13 +794,14 @@ async function updateBoxplot() {
         });
         
         const layout = {
-            title: 'Price Distribution by Neighborhood',
-            xaxis: { title: 'Neighborhood', tickangle: -45, tickfont: { size: 11 } },
-            yaxis: { title: 'Sale Price ($)', tickformat: '$,.0f' },
+            title: { text: 'Price Distribution by Neighborhood', font: { color: '#f5f5f5', family: 'Space Grotesk, sans-serif' } },
+            font: { color: '#bdbdbd', family: 'IBM Plex Mono, monospace' },
+            xaxis: { title: 'Neighborhood', tickangle: -45, tickfont: { size: 11 }, gridcolor: 'rgba(255, 255, 255, 0.08)' },
+            yaxis: { title: 'Sale Price ($)', tickformat: '$,.0f', gridcolor: 'rgba(255, 255, 255, 0.08)' },
             height: 500,
             margin: { l: 80, r: 40, t: 60, b: 100 },
-            plot_bgcolor: '#fafafa',
-            paper_bgcolor: '#ffffff',
+            plot_bgcolor: 'rgba(12, 12, 12, 0.72)',
+            paper_bgcolor: 'rgba(0, 0, 0, 0)',
             showlegend: false
         };
         
@@ -805,7 +834,7 @@ async function updateBoxplot() {
 // ==================== HISTORY FUNCTIONS ====================
 async function loadHistory() {
     try {
-        const response = await fetch('http://localhost:5000/api/history');
+        const response = await fetch(`${API_BASE}/api/history`);
         const data = await response.json();
 
         if (data.success) {
@@ -864,7 +893,7 @@ function displayHistory(history) {
 
 async function loadHistoryStats() {
     try {
-        const response = await fetch('http://localhost:5000/api/history/stats');
+        const response = await fetch(`${API_BASE}/api/history/stats`);
         const data = await response.json();
 
         if (data.success) {
@@ -883,15 +912,108 @@ async function loadHistoryStats() {
     }
 }
 
+function getAdminBearerToken() {
+    return sessionStorage.getItem('ames_admin_bearer') || '';
+}
+
+function updateAdminAuthUI(isUnlocked) {
+    const pill = document.getElementById('adminAuthPill');
+    const text = document.getElementById('adminAuthText');
+    const input = document.getElementById('adminTokenInput');
+    const unlockBtn = document.getElementById('adminUnlockBtn');
+    const lockBtn = document.getElementById('adminLockBtn');
+
+    if (pill) {
+        pill.textContent = isUnlocked ? 'ADMIN UNLOCKED' : 'LOCKED';
+        pill.className = `status-pill ${isUnlocked ? 'verified' : 'checking'}`;
+    }
+    if (text) {
+        text.textContent = isUnlocked
+            ? 'Signed HMAC-SHA256 Bearer session active for destructive actions.'
+            : 'Read-only mode: Admin Token required to delete or clear history.';
+    }
+    if (input) input.style.display = isUnlocked ? 'none' : 'inline-block';
+    if (unlockBtn) unlockBtn.style.display = isUnlocked ? 'none' : 'inline-block';
+    if (lockBtn) lockBtn.style.display = isUnlocked ? 'inline-block' : 'none';
+}
+
+async function checkAdminSession() {
+    const token = getAdminBearerToken();
+    if (!token) {
+        updateAdminAuthUI(false);
+        return;
+    }
+    try {
+        const resp = await fetch(`${API_BASE}/api/auth/status`, {
+            headers: { Authorization: `Bearer ${token}` }
+        });
+        const data = await resp.json();
+        if (!data.authenticated) {
+            sessionStorage.removeItem('ames_admin_bearer');
+            updateAdminAuthUI(false);
+        } else {
+            updateAdminAuthUI(true);
+        }
+    } catch {
+        updateAdminAuthUI(false);
+    }
+}
+
+async function unlockAdminMode() {
+    const input = document.getElementById('adminTokenInput');
+    const rawToken = input ? input.value.trim() : '';
+    if (!rawToken) {
+        showToast('Enter the Admin Token from backend/.admin_token first.');
+        return;
+    }
+    try {
+        const resp = await fetch(`${API_BASE}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token: rawToken })
+        });
+        const data = await resp.json();
+        if (resp.ok && data.success && data.token) {
+            sessionStorage.setItem('ames_admin_bearer', data.token);
+            if (input) input.value = '';
+            updateAdminAuthUI(true);
+            showToast('Admin mode unlocked (HMAC Bearer token issued).');
+            refreshSecurityStatus();
+        } else {
+            showToast(data.error || 'Invalid Admin Token.');
+            refreshSecurityStatus();
+        }
+    } catch {
+        showToast('Cannot reach server to authenticate.');
+    }
+}
+
+function lockAdminMode() {
+    sessionStorage.removeItem('ames_admin_bearer');
+    updateAdminAuthUI(false);
+    showToast('Admin mode locked (read-only).');
+}
+
 async function deletePrediction(id) {
+    const token = getAdminBearerToken();
+    if (!token) {
+        showToast('Locked: Unlock Admin Token above to delete history.');
+        return;
+    }
     if (confirm('Are you sure you want to delete this prediction?')) {
         try {
-            const response = await fetch(`http://localhost:5000/api/history/delete/${id}`, { method: 'DELETE' });
+            const response = await fetch(`${API_BASE}/api/history/delete/${id}`, {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${token}` }
+            });
             const data = await response.json();
-            if (data.success) {
+            if (response.ok && data.success) {
                 loadHistory();
                 loadHistoryStats();
                 showToast('Prediction deleted successfully!');
+            } else {
+                if (response.status === 401) lockAdminMode();
+                showToast(data.error || 'Delete rejected.');
             }
         } catch (error) {
             console.error('Error deleting prediction:', error);
@@ -900,14 +1022,25 @@ async function deletePrediction(id) {
 }
 
 async function clearHistory() {
+    const token = getAdminBearerToken();
+    if (!token) {
+        showToast('Locked: Unlock Admin Token above to clear history.');
+        return;
+    }
     if (confirm('⚠️ Are you sure you want to clear ALL prediction history?')) {
         try {
-            const response = await fetch('http://localhost:5000/api/history/clear', { method: 'DELETE' });
+            const response = await fetch(`${API_BASE}/api/history/clear`, {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${token}` }
+            });
             const data = await response.json();
-            if (data.success) {
+            if (response.ok && data.success) {
                 loadHistory();
                 loadHistoryStats();
                 showToast('All history cleared successfully!');
+            } else {
+                if (response.status === 401) lockAdminMode();
+                showToast(data.error || 'Clear rejected.');
             }
         } catch (error) {
             console.error('Error clearing history:', error);
@@ -939,7 +1072,7 @@ function submitFeedback() {
         return;
     }
 
-    fetch(`http://localhost:5000/api/feedback/${currentFeedbackId}`, {
+    fetch(`${API_BASE}/api/feedback/${currentFeedbackId}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -976,10 +1109,167 @@ function showToast(message) {
     setTimeout(() => toast.classList.remove('show'), 3000);
 }
 
+// ==================== AI SECURITY SHIELD FUNCTIONS ====================
+function getCurrentPredictorPayload() {
+    const grLivArea = parseInt(document.getElementById('GrLivArea')?.value || 1500, 10);
+    const firstFlr = parseInt(document.getElementById('1stFlrSF')?.value || 1000, 10);
+    const lotArea = parseInt(document.getElementById('LotArea')?.value || 10000, 10);
+    const bedrooms = parseInt(document.getElementById('BedroomAbvGr')?.value || 3, 10);
+    const fullBath = parseInt(document.getElementById('FullBath')?.value || 2, 10);
+
+    return {
+        GrLivArea: grLivArea,
+        LotArea: lotArea,
+        TotalBsmtSF: parseInt(document.getElementById('TotalBsmtSF')?.value || 800, 10),
+        '1stFlrSF': firstFlr,
+        '2ndFlrSF': Math.max(0, grLivArea - firstFlr),
+        OverallQual: parseInt(document.getElementById('OverallQual')?.value || 7, 10),
+        OverallCond: parseInt(document.getElementById('OverallCond')?.value || 5, 10),
+        YearBuilt: parseInt(document.getElementById('YearBuilt')?.value || 2000, 10),
+        YearRemodAdd: parseInt(document.getElementById('YearRemodAdd')?.value || 2000, 10),
+        BedroomAbvGr: bedrooms,
+        KitchenAbvGr: 1,
+        TotRmsAbvGrd: bedrooms + fullBath + 3,
+        FullBath: fullBath,
+        HalfBath: parseInt(document.getElementById('HalfBath')?.value || 1, 10),
+        Fireplaces: parseInt(document.getElementById('Fireplaces')?.value || 1, 10),
+        GarageCars: parseInt(document.getElementById('GarageCars')?.value || 2, 10),
+        GarageArea: parseInt(document.getElementById('GarageArea')?.value || 500, 10),
+        Neighborhood: document.getElementById('Neighborhood')?.value || 'NAmes',
+        MSZoning: document.getElementById('MSZoning')?.value || 'RL',
+        WoodDeckSF: parseInt(document.getElementById('WoodDeckSF')?.value || 100, 10),
+        OpenPorchSF: parseInt(document.getElementById('OpenPorchSF')?.value || 50, 10),
+        LotFrontage: Math.round(Math.sqrt(Math.max(1000, lotArea)) / 2)
+    };
+}
+
+async function refreshSecurityStatus() {
+    try {
+        const response = await fetch(`${API_BASE}/api/security-status`);
+        if (!response.ok) return;
+        const status = await response.json();
+        const verified = Boolean(status.model_integrity && status.model_integrity.verified);
+
+        const badgeMini = document.getElementById('integrityBadgeMini');
+        if (badgeMini) {
+            badgeMini.textContent = verified ? 'SHA-256 OK' : 'TAMPERED';
+            badgeMini.className = `status-pill ${verified ? 'verified' : 'tampered'}`;
+        }
+
+        const rateMini = document.getElementById('rateLimitMini');
+        if (rateMini && status.rate_limit) {
+            rateMini.textContent = `${status.rate_limit.remaining} / ${status.rate_limit.max_requests}`;
+        }
+
+        const blockedMini = document.getElementById('blockedMini');
+        if (blockedMini && status.stats) {
+            blockedMini.textContent = `${status.stats.blocked_requests} / ${status.stats.anomalies_flagged}`;
+        }
+
+        const secIntegrity = document.getElementById('sec-integrity');
+        if (secIntegrity) secIntegrity.textContent = verified ? 'Verified' : 'TAMPERED';
+
+        const secRate = document.getElementById('sec-ratelimit');
+        if (secRate && status.rate_limit) {
+            secRate.textContent = `${status.rate_limit.remaining} / ${status.rate_limit.max_requests}`;
+        }
+
+        const secBlocked = document.getElementById('sec-blocked');
+        if (secBlocked && status.stats) secBlocked.textContent = status.stats.blocked_requests;
+
+        const secPoison = document.getElementById('sec-poison-blocked');
+        if (secPoison && status.stats) secPoison.textContent = status.stats.poisoned_feedback_blocked;
+
+        renderManifestTable(status.model_integrity?.files || {});
+        renderSecurityLogs(status.recent_events || []);
+    } catch (err) {
+        const badgeMini = document.getElementById('integrityBadgeMini');
+        if (badgeMini) {
+            badgeMini.textContent = 'Offline';
+            badgeMini.className = 'status-pill tampered';
+        }
+    }
+}
+
+function renderManifestTable(filesMap) {
+    const tbody = document.getElementById('manifestTableBody');
+    if (!tbody) return;
+    tbody.textContent = '';
+
+    const entries = Object.entries(filesMap);
+    if (!entries.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 3;
+        td.className = 'empty-text';
+        td.textContent = 'Manifest data unavailable.';
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+    }
+
+    entries.forEach(([filename, info]) => {
+        const tr = document.createElement('tr');
+        const tdName = document.createElement('td');
+        tdName.textContent = filename;
+
+        const tdHash = document.createElement('td');
+        tdHash.textContent = info.sha256_prefix || info.actual_prefix || 'N/A';
+
+        const tdStatus = document.createElement('td');
+        const pill = document.createElement('span');
+        const isOk = info.status === 'VERIFIED';
+        pill.className = `status-pill ${isOk ? 'verified' : 'tampered'}`;
+        pill.textContent = info.status;
+        tdStatus.appendChild(pill);
+
+        tr.appendChild(tdName);
+        tr.appendChild(tdHash);
+        tr.appendChild(tdStatus);
+        tbody.appendChild(tr);
+    });
+}
+
+function renderSecurityLogs(events) {
+    const list = document.getElementById('securityLogList');
+    if (!list) return;
+    list.textContent = '';
+
+    if (!events.length) {
+        const li = document.createElement('li');
+        li.className = 'log-empty';
+        li.textContent = 'No security events recorded yet.';
+        list.appendChild(li);
+        return;
+    }
+
+    events.slice(0, 15).forEach(ev => {
+        const li = document.createElement('li');
+        li.className = `log-sev-${ev.severity || 'INFO'}`;
+        const strong = document.createElement('strong');
+        strong.textContent = `[${ev.timestamp}] ${ev.event_type}: `;
+        const span = document.createElement('span');
+        span.textContent = ev.detail;
+        li.appendChild(strong);
+        li.appendChild(span);
+        list.appendChild(li);
+    });
+}
+
+function showSimResult(message, isBlocked) {
+    const box = document.getElementById('simResultBox');
+    if (!box) return;
+    box.textContent = message;
+    box.className = `sim-result-box ${isBlocked ? 'blocked' : 'allowed'}`;
+    box.style.display = 'block';
+}
+
 // ==================== EVENT LISTENERS ====================
 document.addEventListener('DOMContentLoaded', function() {
-    // Load home stats on initial load
+    // Load home stats, admin session state, and security status on initial load
     loadHomeStats();
+    checkAdminSession();
+    refreshSecurityStatus();
     
     // Star rating setup for feedback modal
     document.addEventListener('click', function(e) {
@@ -1001,6 +1291,7 @@ document.addEventListener('DOMContentLoaded', function() {
     const errorDiv = document.getElementById('error');
     const priceSpan = document.getElementById('price');
     const rangeSpan = document.getElementById('range');
+    const securityRiskBadge = document.getElementById('securityRiskBadge');
     const errorMessageSpan = document.getElementById('errorMessage');
     const predictBtn = document.querySelector('.predict-btn');
 
@@ -1010,39 +1301,15 @@ document.addEventListener('DOMContentLoaded', function() {
             if (resultDiv) resultDiv.style.display = 'none';
             if (errorDiv) errorDiv.style.display = 'none';
 
-            const formData = {
-                GrLivArea: parseInt(document.getElementById('GrLivArea')?.value || 0),
-                LotArea: parseInt(document.getElementById('LotArea')?.value || 0),
-                TotalBsmtSF: parseInt(document.getElementById('TotalBsmtSF')?.value || 0),
-                '1stFlrSF': parseInt(document.getElementById('1stFlrSF')?.value || 0),
-                OverallQual: parseInt(document.getElementById('OverallQual')?.value || 0),
-                OverallCond: parseInt(document.getElementById('OverallCond')?.value || 0),
-                YearBuilt: parseInt(document.getElementById('YearBuilt')?.value || 0),
-                YearRemodAdd: parseInt(document.getElementById('YearRemodAdd')?.value || 0),
-                BedroomAbvGr: parseInt(document.getElementById('BedroomAbvGr')?.value || 0),
-                FullBath: parseInt(document.getElementById('FullBath')?.value || 0),
-                HalfBath: parseInt(document.getElementById('HalfBath')?.value || 0),
-                Fireplaces: parseInt(document.getElementById('Fireplaces')?.value || 0),
-                GarageCars: parseInt(document.getElementById('GarageCars')?.value || 0),
-                GarageArea: parseInt(document.getElementById('GarageArea')?.value || 0),
-                Neighborhood: document.getElementById('Neighborhood')?.value || 'NAmes',
-                MSZoning: document.getElementById('MSZoning')?.value || 'RL',
-                WoodDeckSF: parseInt(document.getElementById('WoodDeckSF')?.value || 0),
-                OpenPorchSF: parseInt(document.getElementById('OpenPorchSF')?.value || 0)
-            };
-
-            formData['2ndFlrSF'] = 0;
-            formData['KitchenAbvGr'] = 1;
-            formData['TotRmsAbvGrd'] = formData.BedroomAbvGr + formData.FullBath + 3;
-            formData['LotFrontage'] = Math.sqrt(formData.LotArea) / 2;
+            const formData = getCurrentPredictorPayload();
 
             if (predictBtn) {
-                predictBtn.innerHTML = '<span class="loading"></span> Predicting...';
+                predictBtn.textContent = 'Analyzing & Predicting...';
                 predictBtn.disabled = true;
             }
 
             try {
-                const response = await fetch('http://localhost:5000/predict', {
+                const response = await fetch(`${API_BASE}/predict`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(formData)
@@ -1050,9 +1317,22 @@ document.addEventListener('DOMContentLoaded', function() {
 
                 const data = await response.json();
 
-                if (data.success) {
+                if (data.security) {
+                    const lastRiskMini = document.getElementById('lastRiskMini');
+                    if (lastRiskMini) {
+                        const sc = data.security.risk_score !== undefined ? `${data.security.risk_score}/100 ` : '';
+                        lastRiskMini.textContent = `${sc}(${data.security.risk_level || 'LOW'})`;
+                    }
+                }
+
+                if (response.ok && data.success) {
                     if (priceSpan) priceSpan.textContent = data.formatted_price;
-                    if (rangeSpan) rangeSpan.innerHTML = `${data.confidence_range.formatted_lower} - ${data.confidence_range.formatted_upper}`;
+                    if (rangeSpan) rangeSpan.textContent = `${data.confidence_range.formatted_lower} - ${data.confidence_range.formatted_upper}`;
+                    if (securityRiskBadge && data.security) {
+                        const lvl = (data.security.risk_level || 'LOW').toLowerCase();
+                        securityRiskBadge.className = `security-badge ${lvl}`;
+                        securityRiskBadge.textContent = `Risk Score: ${data.security.risk_score}/100 (${data.security.risk_level})`;
+                    }
                     if (resultDiv) resultDiv.style.display = 'block';
                     if (priceSpan) priceSpan.classList.add('pulse');
                     setTimeout(() => priceSpan?.classList.remove('pulse'), 1000);
@@ -1063,7 +1343,8 @@ document.addEventListener('DOMContentLoaded', function() {
                         loadHistoryStats();
                     }
                 } else {
-                    if (errorMessageSpan) errorMessageSpan.textContent = data.error || 'Prediction failed';
+                    const prefix = data.blocked_by ? `[${data.blocked_by}] ` : '';
+                    if (errorMessageSpan) errorMessageSpan.textContent = `${prefix}${data.error || 'Prediction failed'}`;
                     if (errorDiv) errorDiv.style.display = 'block';
                 }
             } catch (error) {
@@ -1072,17 +1353,149 @@ document.addEventListener('DOMContentLoaded', function() {
                 console.error(error);
             } finally {
                 if (predictBtn) {
-                    predictBtn.innerHTML = 'Predict Price';
+                    predictBtn.textContent = 'Predict Price';
                     predictBtn.disabled = false;
                 }
+                refreshSecurityStatus();
             }
         });
     }
 
-    // Input validation for number fields
+    // Attack Simulation Buttons (Tab 6: AI Security)
+    const simAdversarialBtn = document.getElementById('simAdversarialBtn');
+    const simInjectionBtn = document.getElementById('simInjectionBtn');
+    const simPoisonFeedbackBtn = document.getElementById('simPoisonFeedbackBtn');
+    const simExtractionBtn = document.getElementById('simExtractionBtn');
+    const simUnauthDeleteBtn = document.getElementById('simUnauthDeleteBtn');
+
+    if (simAdversarialBtn) {
+        simAdversarialBtn.addEventListener('click', async function() {
+            const payload = getCurrentPredictorPayload();
+            payload.GrLivArea = 9500;
+            payload['1stFlrSF'] = 9000;
+            payload['2ndFlrSF'] = 500;
+            payload.LotArea = 190000;
+            payload.TotalBsmtSF = 9000;
+            payload.OverallQual = 1;
+            payload.BedroomAbvGr = 10;
+            payload.GarageCars = 6;
+            payload.GarageArea = 2400;
+            try {
+                const resp = await fetch(`${API_BASE}/predict`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const body = await resp.json();
+                showSimResult(`HTTP ${resp.status} [${body.blocked_by || 'STATUS'}]: ${body.error || 'Allowed'}`, !resp.ok);
+            } catch (e) {
+                showSimResult('Server unreachable on port 5000.', true);
+            }
+            refreshSecurityStatus();
+        });
+    }
+
+    if (simInjectionBtn) {
+        simInjectionBtn.addEventListener('click', async function() {
+            const payload = getCurrentPredictorPayload();
+            payload.Neighborhood = "<script>alert('xss')</script> OR 1=1--";
+            try {
+                const resp = await fetch(`${API_BASE}/predict`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const body = await resp.json();
+                showSimResult(`HTTP ${resp.status} [${body.blocked_by || 'STATUS'}]: ${body.error || 'Allowed'}`, !resp.ok);
+            } catch (e) {
+                showSimResult('Server unreachable on port 5000.', true);
+            }
+            refreshSecurityStatus();
+        });
+    }
+
+    if (simPoisonFeedbackBtn) {
+        simPoisonFeedbackBtn.addEventListener('click', async function() {
+            try {
+                let targetId = null;
+                const histResp = await fetch(`${API_BASE}/api/history`);
+                const histData = await histResp.json();
+                if (histData.history && histData.history.length > 0) {
+                    targetId = histData.history[0].id;
+                } else {
+                    const predResp = await fetch(`${API_BASE}/predict`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(getCurrentPredictorPayload())
+                    });
+                    const predData = await predResp.json();
+                    targetId = predData.prediction_id;
+                }
+
+                const resp = await fetch(`${API_BASE}/api/feedback/${targetId || 1}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ actual_price: 1950000, user_rating: 1 })
+                });
+                const body = await resp.json();
+                showSimResult(`HTTP ${resp.status} [${body.blocked_by || 'STATUS'}]: ${body.error || body.message}`, !resp.ok);
+            } catch (e) {
+                showSimResult('Server unreachable on port 5000.', true);
+            }
+            refreshSecurityStatus();
+        });
+    }
+
+    if (simExtractionBtn) {
+        simExtractionBtn.addEventListener('click', async function() {
+            simExtractionBtn.disabled = true;
+            const payload = getCurrentPredictorPayload();
+            let hitLimit = false;
+            for (let i = 0; i < 14; i++) {
+                try {
+                    const resp = await fetch(`${API_BASE}/predict`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    const body = await resp.json();
+                    if (resp.status === 429) {
+                        showSimResult(`HTTP 429 [${body.blocked_by}]: ${body.error}`, true);
+                        hitLimit = true;
+                        break;
+                    }
+                } catch (e) {
+                    showSimResult('Server unreachable on port 5000.', true);
+                    break;
+                }
+            }
+            if (!hitLimit) {
+                showSimResult('Burst finished; click once more to exceed 12 req/30s window.', false);
+            }
+            simExtractionBtn.disabled = false;
+            refreshSecurityStatus();
+        });
+    }
+
+    if (simUnauthDeleteBtn) {
+        simUnauthDeleteBtn.addEventListener('click', async function() {
+            try {
+                const resp = await fetch(`${API_BASE}/api/history/clear`, {
+                    method: 'DELETE'
+                });
+                const body = await resp.json();
+                showSimResult(`HTTP ${resp.status} [${body.blocked_by || 'AUTH'}]: ${body.error}`, !resp.ok);
+            } catch (e) {
+                showSimResult('Server unreachable on port 5000.', true);
+            }
+            refreshSecurityStatus();
+        });
+    }
+
+    // Input validation on change/blur (prevents overwriting mid-keystroke)
     const inputs = document.querySelectorAll('input[type="number"]');
     inputs.forEach(input => {
-        input.addEventListener('input', function() {
+        input.addEventListener('change', function() {
             const min = parseFloat(this.min);
             const max = parseFloat(this.max);
             let value = parseFloat(this.value);

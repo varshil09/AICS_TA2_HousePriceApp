@@ -1,0 +1,12 @@
+{
+  "algorithm": "sha256",
+  "generated_at": "2026-12-01T17:29:00.479044+00:00",
+  "files": {
+    "ridge_model.pkl": "03aa2b0e1092198fe1711aa610f91e83b3f598e6ce2243ca35e975c2b98fe0e6",
+    "scaler.pkl": "fb042e00b436915048208b5be2f37a1be491fa283568a344492db82dcb7d312d",
+    "label_encoders.pkl": "48a2793917d7c4a45cfea5e9b9b8abd536d8de8dd838c87ee02518424775714d",
+    "imputation_values.pkl": "2273a0d41e79d5e77bb8a2bdbc4396b355bf2275ebde4f24efe1388eb125b2ad",
+    "feature_info.pkl": "4c9176c62d58f9d6f02f3dcd6e0cc40d5db6a67352915f936124f8f9be7dd92a",
+    "anomaly_detector.pkl": "4b4ac269d46086e84aae6199c81fc8c7d9466247cf3dd242b5190093525e7937"
+  }
+}

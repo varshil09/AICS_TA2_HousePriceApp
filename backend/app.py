@@ -1,27 +1,66 @@
-from flask import Flask, request, jsonify
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+from datetime import datetime
+from functools import wraps
+import warnings
+
+from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 import joblib
 import numpy as np
 import pandas as pd
-import os
-import sqlite3
-import json
-from datetime import datetime
-import threading
-import time
+from sklearn.ensemble import IsolationForest
 from sklearn.linear_model import Ridge
-from sklearn.preprocessing import StandardScaler, LabelEncoder
 from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
 from sklearn.model_selection import train_test_split
-import warnings
+from sklearn.preprocessing import StandardScaler
+
+from security import (
+    AdminTokenManager,
+    REQUIRED_MODEL_FILES,
+    SecurityAuditLog,
+    SlidingWindowRateLimiter,
+    assess_input_anomaly,
+    generate_manifest,
+    validate_and_sanitize_input,
+    validate_feedback_submission,
+    verify_manifest,
+)
+
 warnings.filterwarnings('ignore')
 
 app = Flask(__name__)
-CORS(app)
+
+# Restrict CORS to local development origins only (plus 'null' for file:// opening)
+ALLOWED_CORS_ORIGINS = [
+    re.compile(r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"),
+    "null",
+]
+CORS(
+    app,
+    origins=ALLOWED_CORS_ORIGINS,
+    methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Admin-Token"],
+)
+
+# Security subsystems
+current_dir = os.path.dirname(os.path.abspath(__file__))
+project_root = os.path.dirname(current_dir)
+frontend_dir = os.path.join(project_root, 'frontend')
+
+audit_log = SecurityAuditLog(max_events=50)
+rate_limiter = SlidingWindowRateLimiter(max_requests=12, window_seconds=30)
+auth_limiter = SlidingWindowRateLimiter(max_requests=6, window_seconds=60)
+admin_auth = AdminTokenManager(os.path.join(current_dir, '.admin_token'), ttl_seconds=3600)
+integrity_report = {"verified": False, "error": "Not initialized", "files": {}}
 
 # Database setup
 DATABASE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'predictions.db')
-TRAINING_THRESHOLD = 3  # Retrain after every 3 verified predictions (for testing, you can increase to 10)
+TRAINING_THRESHOLD = 3
 
 # Global variables for model management
 current_model = None
@@ -29,13 +68,10 @@ current_scaler = None
 current_label_encoders = None
 current_feature_info = None
 imputation_values = None
+anomaly_detector = None
 model_version = 1
 is_training = False
 original_training_samples = 0
-
-# Get the absolute paths
-current_dir = os.path.dirname(os.path.abspath(__file__))
-project_root = os.path.dirname(current_dir)
 
 # Model paths
 model_folder = os.path.join(project_root, 'model')
@@ -47,6 +83,7 @@ scaler_path = os.path.join(model_folder, 'scaler.pkl')
 encoders_path = os.path.join(model_folder, 'label_encoders.pkl')
 imputation_path = os.path.join(model_folder, 'imputation_values.pkl')
 feature_info_path = os.path.join(model_folder, 'feature_info.pkl')
+anomaly_detector_path = os.path.join(model_folder, 'anomaly_detector.pkl')
 
 # Load training data
 train_data_path = os.path.join(current_dir, 'data', 'train.csv')
@@ -55,6 +92,53 @@ original_training_samples = len(train_df)
 
 print(f"📊 Original training data: {original_training_samples} samples")
 print(f"📁 Model folder: {model_folder}")
+
+
+def _get_client_ip() -> str:
+    return request.remote_addr or "127.0.0.1"
+
+
+def _extract_token() -> str:
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return request.headers.get("X-Admin-Token", "").strip()
+
+
+def require_admin_token(fn):
+    """Protect destructive/privileged routes with Bearer or Admin token authentication."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        token = _extract_token()
+        is_valid = admin_auth.verify_bearer_token(token) or admin_auth.verify_passkey(token)
+        if not is_valid:
+            client_ip = _get_client_ip()
+            audit_log.record(
+                "UNAUTHORIZED_ADMIN_ACTION",
+                "CRITICAL",
+                f"Blocked unauthenticated request to {request.method} {request.path}.",
+                client_ip=client_ip,
+            )
+            return jsonify({
+                "success": False,
+                "blocked_by": "TOKEN_AUTH_GUARD",
+                "error": "Admin token required. Unlock Admin Mode with your token first.",
+            }), 401
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+@app.after_request
+def add_security_headers(response):
+    """Attach defensive HTTP security headers to every response."""
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    if request.path.startswith("/api/") or request.path in ("/predict", "/health"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none';"
+    return response
 
 # ==================== DATABASE INITIALIZATION ====================
 def init_database():
@@ -134,33 +218,51 @@ def init_database():
 
 # ==================== MODEL LOADING ====================
 def load_initial_models():
-    global current_model, current_scaler, current_label_encoders, current_feature_info, imputation_values, model_version
-    
+    global current_model, current_scaler, current_label_encoders, current_feature_info
+    global imputation_values, anomaly_detector, model_version, integrity_report
+
+    integrity_report = verify_manifest(model_folder, REQUIRED_MODEL_FILES)
+    if not integrity_report.get("verified"):
+        current_model = None
+        audit_log.record(
+            "MODEL_TAMPER_DETECTED",
+            "CRITICAL",
+            integrity_report.get("error", "Model artifact integrity verification failed."),
+            client_ip="system",
+        )
+        print(f"❌ Model integrity check failed: {integrity_report.get('error')}")
+        return
+
     try:
         current_model = joblib.load(model_path)
         current_scaler = joblib.load(scaler_path)
         current_label_encoders = joblib.load(encoders_path)
         imputation_values = joblib.load(imputation_path)
         current_feature_info = joblib.load(feature_info_path)
-        print("✅ Initial model loaded successfully!")
-        
-        # Get latest model version from database
+        anomaly_detector = joblib.load(anomaly_detector_path)
+        audit_log.record(
+            "MODEL_INTEGRITY_VERIFIED",
+            "INFO",
+            f"Verified SHA-256 hashes for {len(REQUIRED_MODEL_FILES)} ML artifacts.",
+            client_ip="system",
+        )
+        print("✅ Initial model loaded and SHA-256 verified!")
+
         conn = sqlite3.connect(DATABASE_PATH)
         cursor = conn.cursor()
         cursor.execute("SELECT MAX(version) FROM model_versions WHERE is_active = 1")
         result = cursor.fetchone()
         conn.close()
-        
+
         if result[0] is None:
             save_initial_model_version()
         else:
             model_version = result[0]
             print(f"📌 Current model version: {model_version}")
-        
+
     except Exception as e:
+        current_model = None
         print(f"❌ Error loading model: {e}")
-        print("Please run model.py first to train the initial model")
-        exit(1)
 
 def save_initial_model_version():
     """Save initial model version info to database"""
@@ -179,11 +281,11 @@ def save_initial_model_version():
         
         for col in numeric_cols:
             if col in X.columns:
-                X[col].fillna(X[col].median(), inplace=True)
+                X[col] = X[col].fillna(X[col].median())
         
         for col in categorical_cols:
             if col in X.columns:
-                X[col].fillna(X[col].mode()[0] if len(X[col].mode()) > 0 else 'Unknown', inplace=True)
+                X[col] = X[col].fillna(X[col].mode()[0] if len(X[col].mode()) > 0 else 'Unknown')
         
         X_encoded = X[numeric_cols].copy()
         for col in categorical_cols:
@@ -216,7 +318,8 @@ def save_initial_model_version():
 # ==================== MODEL RETRAINING FUNCTION ====================
 def retrain_with_all_data():
     """Retrain model using original data + all verified user predictions"""
-    global is_training, current_model, current_scaler, current_label_encoders, model_version
+    global is_training, current_model, current_scaler, current_label_encoders
+    global anomaly_detector, integrity_report, model_version
     
     if is_training:
         print("⚠️ Training already in progress, skipping...")
@@ -308,12 +411,12 @@ def retrain_with_all_data():
         
         for col in numeric_cols:
             if col in combined_features.columns:
-                combined_features[col].fillna(combined_features[col].median(), inplace=True)
+                combined_features[col] = combined_features[col].fillna(combined_features[col].median())
         
         for col in categorical_cols:
             if col in combined_features.columns:
                 mode_val = combined_features[col].mode()
-                combined_features[col].fillna(mode_val[0] if len(mode_val) > 0 else 'Unknown', inplace=True)
+                combined_features[col] = combined_features[col].fillna(mode_val[0] if len(mode_val) > 0 else 'Unknown')
         
         # Encode categorical variables
         X_encoded = combined_features[numeric_cols].copy()
@@ -341,12 +444,12 @@ def retrain_with_all_data():
         
         for col in numeric_cols:
             if col in original_processed.columns:
-                original_processed[col].fillna(original_processed[col].median(), inplace=True)
+                original_processed[col] = original_processed[col].fillna(original_processed[col].median())
         
         for col in categorical_cols:
             if col in original_processed.columns:
                 mode_val = original_processed[col].mode()
-                original_processed[col].fillna(mode_val[0] if len(mode_val) > 0 else 'Unknown', inplace=True)
+                original_processed[col] = original_processed[col].fillna(mode_val[0] if len(mode_val) > 0 else 'Unknown')
         
         # Encode original features
         X_original_encoded = original_processed[numeric_cols].copy()
@@ -409,19 +512,30 @@ def retrain_with_all_data():
             print(f"\n✅ Model IMPROVED! Accuracy +{accuracy_improvement:.4f}")
             print(f"   RMSE -${rmse_improvement:,.2f}")
             
-            # Update global model
+            # Update global model and re-sign integrity manifest
             current_model = new_model
-            
-            # Create and fit new scaler with combined data
+
             new_scaler = StandardScaler()
-            new_scaler.fit(X_encoded)
+            X_retrain_scaled = new_scaler.fit_transform(X_encoded)
             current_scaler = new_scaler
-            
+
+            new_detector = IsolationForest(n_estimators=150, contamination=0.03, random_state=42)
+            new_detector.fit(X_retrain_scaled)
+            anomaly_detector = new_detector
+
             model_version += 1
-            
-            # Save new model files
+
             joblib.dump(current_model, model_path)
             joblib.dump(current_scaler, scaler_path)
+            joblib.dump(anomaly_detector, anomaly_detector_path)
+            generate_manifest(model_folder, REQUIRED_MODEL_FILES)
+            integrity_report = verify_manifest(model_folder, REQUIRED_MODEL_FILES)
+            audit_log.record(
+                "MODEL_RESIGNED",
+                "INFO",
+                f"Active learning updated to v{model_version} and regenerated SHA-256 manifest.",
+                client_ip="system",
+            )
             
             # Mark predictions as added to training
             conn = sqlite3.connect(DATABASE_PATH)
@@ -597,44 +711,128 @@ def get_model_info():
 
 @app.route('/api/feedback/<int:prediction_id>', methods=['POST'])
 def add_feedback(prediction_id):
-    """Add actual sale price feedback and trigger retraining"""
+    """Add actual sale price feedback with active-learning poisoning protection"""
+    client_ip = _get_client_ip()
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True) or {}
         actual_price = data.get('actual_price')
         user_rating = data.get('user_rating', 3)
-        
-        if not actual_price:
+
+        if actual_price is None or actual_price == "":
             return jsonify({'success': False, 'error': 'Actual price required'}), 400
-        
+
         conn = sqlite3.connect(DATABASE_PATH)
         cursor = conn.cursor()
-        
+        cursor.execute('SELECT predicted_price FROM predictions WHERE id = ?', (prediction_id,))
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            return jsonify({'success': False, 'error': 'Prediction record not found'}), 404
+
+        predicted_price = float(row[0] or 0)
+        clean_price, clean_rating, err = validate_feedback_submission(
+            actual_price, user_rating, predicted_price
+        )
+        if err:
+            conn.close()
+            audit_log.record(
+                "FEEDBACK_POISONING_BLOCKED",
+                "CRITICAL",
+                err,
+                client_ip=client_ip,
+            )
+            return jsonify({
+                'success': False,
+                'blocked_by': 'FEEDBACK_POISONING_GUARD',
+                'error': err,
+            }), 422
+
         cursor.execute('''
             UPDATE predictions 
             SET actual_price = ?, is_verified = 1, user_rating = ?
             WHERE id = ?
-        ''', (actual_price, user_rating, prediction_id))
-        
+        ''', (clean_price, clean_rating, prediction_id))
+
         conn.commit()
         conn.close()
-        
+
+        audit_log.record(
+            "FEEDBACK_VERIFIED",
+            "INFO",
+            f"Accepted verified sale price ${clean_price:,.0f} for prediction #{prediction_id}.",
+            client_ip=client_ip,
+        )
+
         # Check and trigger retraining
         check_and_retrain()
-        
+
         return jsonify({
             'success': True,
-            'message': 'Feedback recorded! Model will improve with this data.'
+            'message': 'Feedback recorded safely! Model will improve with this data.'
         })
-        
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 400
+
+    except Exception:
+        return jsonify({'success': False, 'error': 'Unable to record feedback safely.'}), 400
+
+@app.route('/api/auth/login', methods=['POST'])
+def admin_login():
+    """Verify Admin Token and issue an HMAC-SHA256 signed Bearer session token."""
+    client_ip = _get_client_ip()
+    allowed, _, retry_after = auth_limiter.check(f"auth:{client_ip}")
+    if not allowed:
+        audit_log.record(
+            "AUTH_BRUTEFORCE_BLOCKED",
+            "CRITICAL",
+            f"Blocked repeated invalid admin token attempts (retry in {retry_after}s).",
+            client_ip=client_ip,
+        )
+        return jsonify({
+            "success": False,
+            "blocked_by": "AUTH_RATE_LIMITER",
+            "error": f"Too many login attempts. Retry in {retry_after}s.",
+        }), 429
+
+    data = request.get_json(silent=True) or {}
+    candidate = data.get("token", "")
+    if not admin_auth.verify_passkey(candidate):
+        audit_log.record(
+            "AUTH_LOGIN_FAILED",
+            "WARN",
+            "Rejected invalid Admin Token login attempt.",
+            client_ip=client_ip,
+        )
+        return jsonify({"success": False, "error": "Invalid Admin Token."}), 401
+
+    session = admin_auth.issue_bearer_token()
+    audit_log.record(
+        "ADMIN_SESSION_ISSUED",
+        "INFO",
+        "Issued signed HMAC-SHA256 Bearer session token (TTL 3600s).",
+        client_ip=client_ip,
+    )
+    return jsonify({"success": True, **session})
+
+
+@app.route('/api/auth/status', methods=['GET'])
+def admin_auth_status():
+    token = _extract_token()
+    authenticated = admin_auth.verify_bearer_token(token) or admin_auth.verify_passkey(token)
+    return jsonify({"authenticated": authenticated})
+
 
 @app.route('/api/force-retrain', methods=['POST'])
+@require_admin_token
 def force_retrain():
-    """Manually trigger model retraining"""
+    """Manually trigger model retraining (Admin Token required)"""
     if is_training:
         return jsonify({'success': False, 'error': 'Training already in progress'}), 400
-    
+
+    audit_log.record(
+        "ADMIN_FORCE_RETRAIN",
+        "INFO",
+        "Authenticated admin triggered manual retraining.",
+        client_ip=_get_client_ip(),
+    )
     threading.Thread(target=retrain_with_all_data).start()
     return jsonify({'success': True, 'message': 'Retraining started in background'})
 
@@ -721,11 +919,20 @@ def get_price_by_quality():
         'stds': quality_stats['std'].tolist()
     })
 
+ALLOWED_NUMERIC_CHART_COLS = {
+    'GrLivArea', 'TotalBsmtSF', 'LotArea', 'OverallQual', 'YearBuilt',
+    'GarageCars', '1stFlrSF', 'FullBath', 'BedroomAbvGr', 'Fireplaces',
+}
+ALLOWED_CATEGORICAL_CHART_COLS = {'Neighborhood', 'MSZoning'}
+
+
 @app.route('/api/scatter-data', methods=['GET'])
 def get_scatter_data():
     x_feature = request.args.get('x', 'GrLivArea')
     color_feature = request.args.get('color', 'OverallQual')
-    
+    if x_feature not in ALLOWED_NUMERIC_CHART_COLS or color_feature not in ALLOWED_NUMERIC_CHART_COLS:
+        return jsonify({'success': False, 'error': 'Invalid chart feature requested.'}), 400
+
     data = train_df[[x_feature, 'SalePrice', color_feature]].dropna()
     if len(data) > 1000:
         data = data.sample(n=1000, random_state=42)
@@ -749,7 +956,9 @@ def get_scatter_data():
 def get_3d_scatter_data():
     x_feature = request.args.get('x', 'GrLivArea')
     y_feature = request.args.get('y', 'OverallQual')
-    
+    if x_feature not in ALLOWED_NUMERIC_CHART_COLS or y_feature not in ALLOWED_NUMERIC_CHART_COLS:
+        return jsonify({'success': False, 'error': 'Invalid 3D chart feature requested.'}), 400
+
     data = train_df[[x_feature, y_feature, 'SalePrice']].dropna()
     if len(data) > 500:
         data = data.sample(n=500, random_state=42)
@@ -772,6 +981,8 @@ def get_3d_scatter_data():
 @app.route('/api/boxplot-data', methods=['GET'])
 def get_boxplot_data():
     feature = request.args.get('feature', 'Neighborhood')
+    if feature not in ALLOWED_CATEGORICAL_CHART_COLS:
+        return jsonify({'success': False, 'error': 'Invalid boxplot feature requested.'}), 400
     top_categories = train_df[feature].value_counts().head(10).index
     filtered_data = train_df[train_df[feature].isin(top_categories)]
     
@@ -878,6 +1089,7 @@ def get_history_stats():
         return jsonify({'success': True, 'total_predictions': 0})
 
 @app.route('/api/history/clear', methods=['DELETE'])
+@require_admin_token
 def clear_history():
     try:
         conn = sqlite3.connect(DATABASE_PATH)
@@ -885,11 +1097,19 @@ def clear_history():
         cursor.execute('DELETE FROM predictions')
         conn.commit()
         conn.close()
+        audit_log.record(
+            "ADMIN_HISTORY_CLEARED",
+            "WARN",
+            "Authenticated admin cleared prediction history.",
+            client_ip=_get_client_ip(),
+        )
         return jsonify({'success': True, 'message': 'History cleared successfully'})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception:
+        return jsonify({'success': False, 'error': 'Unable to clear history.'}), 400
+
 
 @app.route('/api/history/delete/<int:prediction_id>', methods=['DELETE'])
+@require_admin_token
 def delete_prediction(prediction_id):
     try:
         conn = sqlite3.connect(DATABASE_PATH)
@@ -897,15 +1117,136 @@ def delete_prediction(prediction_id):
         cursor.execute('DELETE FROM predictions WHERE id = ?', (prediction_id,))
         conn.commit()
         conn.close()
+        audit_log.record(
+            "ADMIN_RECORD_DELETED",
+            "INFO",
+            f"Authenticated admin deleted prediction #{prediction_id}.",
+            client_ip=_get_client_ip(),
+        )
         return jsonify({'success': True, 'message': 'Prediction deleted successfully'})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception:
+        return jsonify({'success': False, 'error': 'Unable to delete prediction.'}), 400
+
+# ==================== SECURITY & UI ENDPOINTS ====================
+@app.route('/ui/')
+@app.route('/ui/<path:filename>')
+def serve_frontend(filename='index.html'):
+    """Serve frontend directly over HTTP on localhost."""
+    return send_from_directory(frontend_dir, filename)
+
+
+@app.route('/health', methods=['GET'])
+def health_check():
+    verified = integrity_report.get('verified', False)
+    return jsonify({
+        'status': 'healthy' if verified else 'degraded_integrity_failure',
+        'model_integrity_verified': verified,
+        'model_version': model_version,
+    }), (200 if verified else 503)
+
+
+@app.route('/api/security-status', methods=['GET'])
+def get_security_status():
+    client_ip = _get_client_ip()
+    snapshot = audit_log.snapshot()
+    return jsonify({
+        'model_integrity': integrity_report,
+        'model_version': model_version,
+        'rate_limit': {
+            'max_requests': rate_limiter.max_requests,
+            'window_seconds': rate_limiter.window_seconds,
+            'remaining': rate_limiter.remaining(client_ip),
+        },
+        'hardening': {
+            'debug_mode': False,
+            'cors_restricted': True,
+            'security_headers': True,
+            'strict_schema_validation': True,
+            'pickle_sha256_verification': True,
+            'active_learning_poison_guard': True,
+            'token_protected_admin': True,
+            'anomaly_detection': 'IsolationForest + Z-Score',
+        },
+        'stats': {
+            'total_requests': snapshot['total_requests'],
+            'blocked_requests': snapshot['blocked_requests'],
+            'anomalies_flagged': snapshot['anomalies_flagged'],
+            'poisoned_feedback_blocked': snapshot['poisoned_feedback_blocked'],
+        },
+        'recent_events': snapshot['events'],
+    })
+
 
 # ==================== PREDICTION ENDPOINT ====================
 @app.route('/predict', methods=['POST'])
 def predict():
+    client_ip = _get_client_ip()
+
+    # 1. Rate limiting (Model Extraction & DoS defense)
+    allowed, remaining, retry_after = rate_limiter.check(client_ip)
+    if not allowed:
+        audit_log.record(
+            "RATE_LIMIT_EXCEEDED",
+            "CRITICAL",
+            f"Blocked burst exceeding {rate_limiter.max_requests} req/{rate_limiter.window_seconds}s.",
+            client_ip=client_ip,
+        )
+        resp = jsonify({
+            'success': False,
+            'blocked_by': 'RATE_LIMITER',
+            'error': f'Rate limit exceeded. Retry in {retry_after}s (Model Extraction protection).',
+            'security': {
+                'risk_level': 'HIGH',
+                'rate_limit_remaining': 0,
+                'retry_after': retry_after,
+            },
+        })
+        resp.status_code = 429
+        resp.headers['Retry-After'] = str(retry_after)
+        return resp
+
+    # 2. Model integrity gate
+    if not integrity_report.get('verified') or current_model is None:
+        return jsonify({
+            'success': False,
+            'blocked_by': 'INTEGRITY_CHECK',
+            'error': 'Prediction disabled: model artifact SHA-256 verification failed.',
+        }), 503
+
     try:
-        data = request.get_json()
+        # 3. Safe JSON parsing
+        raw_data = request.get_json(silent=True)
+        if raw_data is None:
+            audit_log.record(
+                "INPUT_VALIDATION_BLOCKED",
+                "WARN",
+                "Rejected malformed or non-JSON prediction payload.",
+                client_ip=client_ip,
+            )
+            return jsonify({
+                'success': False,
+                'blocked_by': 'SCHEMA_VALIDATOR',
+                'error': 'Invalid JSON payload.',
+                'security': {'risk_level': 'MEDIUM', 'rate_limit_remaining': remaining},
+            }), 400
+
+        # 4. Strict schema, injection, and domain-bound validation
+        data, validation_error, event_type = validate_and_sanitize_input(
+            raw_data, current_feature_info, current_label_encoders
+        )
+        if validation_error:
+            severity = "CRITICAL" if event_type == "INJECTION_ATTEMPT_BLOCKED" else "WARN"
+            audit_log.record(event_type, severity, validation_error, client_ip=client_ip)
+            return jsonify({
+                'success': False,
+                'blocked_by': event_type,
+                'error': validation_error,
+                'security': {
+                    'risk_level': 'HIGH' if severity == 'CRITICAL' else 'MEDIUM',
+                    'rate_limit_remaining': remaining,
+                },
+            }), 400
+
         input_df = pd.DataFrame([data])
 
         required_features = current_feature_info['features']
@@ -923,38 +1264,62 @@ def predict():
 
         for col in numeric_cols:
             if col in input_df.columns and pd.isnull(input_df[col]).any():
-                input_df[col].fillna(imputation_values['numeric_medians'].get(col, 0), inplace=True)
+                input_df[col] = input_df[col].fillna(imputation_values['numeric_medians'].get(col, 0))
 
         for col in categorical_cols:
             if col in input_df.columns and pd.isnull(input_df[col]).any():
-                input_df[col].fillna(imputation_values['categorical_modes'].get(col, 'None'), inplace=True)
+                input_df[col] = input_df[col].fillna(imputation_values['categorical_modes'].get(col, 'None'))
 
-        X_numeric = input_df[numeric_cols].copy()
-        X_encoded = X_numeric.copy()
-
+        X_encoded = input_df[numeric_cols].copy()
         for col in categorical_cols:
             if col in input_df.columns:
-                try:
-                    X_encoded[col] = current_label_encoders[col].transform(input_df[col].astype(str))
-                except:
-                    X_encoded[col] = -1
+                X_encoded[col] = current_label_encoders[col].transform(input_df[col].astype(str))
 
         X_encoded = X_encoded[current_feature_info['all_features']]
         X_scaled = current_scaler.transform(X_encoded)
-        prediction = current_model.predict(X_scaled)[0]
+
+        # 5. AI-based Out-of-Distribution / Adversarial Anomaly Detection
+        anomaly_report = assess_input_anomaly(
+            X_scaled, current_feature_info['all_features'], anomaly_detector
+        )
+
+        if anomaly_report['risk_level'] == 'HIGH':
+            top_desc = ", ".join(
+                f"{f['feature']} (z={f['z_score']:+.1f})"
+                for f in anomaly_report['top_anomalous_features']
+            ) or f"max |z|={anomaly_report['max_z_score']}"
+            audit_log.record(
+                "ANOMALY_BLOCKED",
+                "CRITICAL",
+                f"Blocked adversarial/OOD input (risk={anomaly_report['risk_score']}/100; {top_desc}).",
+                client_ip=client_ip,
+            )
+            return jsonify({
+                'success': False,
+                'blocked_by': 'ANOMALY_DETECTOR',
+                'error': (
+                    f"Blocked suspicious adversarial/OOD input "
+                    f"(Risk {anomaly_report['risk_score']}/100: {top_desc})."
+                ),
+                'security': {
+                    **anomaly_report,
+                    'rate_limit_remaining': remaining,
+                },
+            }), 422
+
+        prediction = max(0.0, float(current_model.predict(X_scaled)[0]))
 
         confidence_lower = prediction * 0.9
         confidence_upper = prediction * 1.1
-        
+
         formatted_price = f"${prediction:,.2f}"
         formatted_lower = f"${confidence_lower:,.2f}"
         formatted_upper = f"${confidence_upper:,.2f}"
-        
-        mean_price = train_df['SalePrice'].mean()
+
+        mean_price = float(train_df['SalePrice'].mean())
         vs_average_diff = f"${prediction - mean_price:,.0f}"
         vs_average_percent = f"{((prediction - mean_price) / mean_price * 100):.1f}%"
-        
-        # Extract key features for display
+
         input_features = {
             'GrLivArea': data.get('GrLivArea', 0),
             'OverallQual': data.get('OverallQual', 0),
@@ -964,12 +1329,12 @@ def predict():
             'TotalBsmtSF': data.get('TotalBsmtSF', 0),
             'Fireplaces': data.get('Fireplaces', 0)
         }
-        
-        # Save to database
+
+        prediction_id = None
         try:
             conn = sqlite3.connect(DATABASE_PATH)
             cursor = conn.cursor()
-            
+
             cursor.execute('''
                 INSERT INTO predictions 
                 (timestamp, predicted_price, formatted_price, 
@@ -989,14 +1354,27 @@ def predict():
                 vs_average_diff,
                 vs_average_percent
             ))
-            
+
             prediction_id = cursor.lastrowid
             conn.commit()
             conn.close()
-            print(f"✅ Prediction saved with ID: {prediction_id}")
-            
         except Exception as db_error:
             print(f"⚠️ Database error: {db_error}")
+
+        if anomaly_report['risk_level'] == 'MEDIUM':
+            audit_log.record(
+                "ANOMALY_WARN",
+                "WARN",
+                f"Allowed unusual input with warning (risk={anomaly_report['risk_score']}/100).",
+                client_ip=client_ip,
+            )
+        else:
+            audit_log.record(
+                "PREDICTION_ALLOWED",
+                "INFO",
+                f"Prediction {formatted_price} passed all checks (risk={anomaly_report['risk_score']}/100).",
+                client_ip=client_ip,
+            )
 
         return jsonify({
             'success': True,
@@ -1013,33 +1391,41 @@ def predict():
                 'avg_price': f"${mean_price:,.0f}",
                 'difference': vs_average_diff,
                 'percent_diff': vs_average_percent
+            },
+            'security': {
+                **anomaly_report,
+                'model_integrity_verified': True,
+                'rate_limit_remaining': remaining,
             }
         })
 
-    except Exception as e:
-        print("Error:", str(e))
-        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception:
+        audit_log.record(
+            "INTERNAL_ERROR",
+            "WARN",
+            "Unexpected error while processing prediction request.",
+            client_ip=client_ip,
+        )
+        return jsonify({'success': False, 'error': 'Unable to process prediction request safely.'}), 500
+
 
 # ==================== INITIALIZATION ====================
+init_database()
+load_initial_models()
+
 if __name__ == '__main__':
-    # Initialize database
-    init_database()
-    
-    # Load models
-    load_initial_models()
-    
-    # Calculate statistics for display
     mean_price = train_df['SalePrice'].mean()
-    
+
     print("\n" + "="*60)
-    print("🚀 AMES HOUSE PRICE PREDICTOR API")
+    print("🚀 AMES HOUSE PRICE PREDICTOR API (HARDENED)")
     print("="*60)
     print(f"📊 Model Version: {model_version}")
     print(f"📈 Training Samples: {original_training_samples}")
     print(f"💰 Average Price: ${mean_price:,.2f}")
+    print(f"🔐 Model Integrity Verified: {integrity_report.get('verified', False)}")
+    print(f"🔑 Admin Token (stored in backend/.admin_token): {admin_auth.admin_token}")
     print(f"🔄 Auto-retrain threshold: {TRAINING_THRESHOLD} verified predictions")
     print("="*60)
-    print("\n✅ Server is running on http://localhost:5000")
-    print("💡 Tip: Add actual sale prices to improve the model!\n")
-    
-    app.run(debug=True, port=5000)
+    print("\n✅ Server is running on http://127.0.0.1:5000 (UI: http://127.0.0.1:5000/ui/)\n")
+
+    app.run(host='127.0.0.1', port=5000, debug=False)

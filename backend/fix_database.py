@@ -5,24 +5,24 @@ DATABASE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'predic
 
 def fix_database():
     """Completely fix database schema"""
-    
+
     conn = sqlite3.connect(DATABASE_PATH)
     cursor = conn.cursor()
-    
+
     print("="*60)
     print("FIXING DATABASE SCHEMA")
     print("="*60)
-    
+
     # Check existing table
     cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='predictions'")
     table_exists = cursor.fetchone()
-    
+
     if table_exists:
         # Get current columns
         cursor.execute("PRAGMA table_info(predictions)")
         columns = [col[1] for col in cursor.fetchall()]
         print(f"\nCurrent columns: {columns}")
-        
+
         # List of required columns
         required_columns = {
             'id': 'INTEGER PRIMARY KEY AUTOINCREMENT',
@@ -43,7 +43,7 @@ def fix_database():
             'user_rating': 'INTEGER',
             'training_weight': 'REAL DEFAULT 0.8'
         }
-        
+
         # Add missing columns
         for col_name, col_type in required_columns.items():
             if col_name not in columns and col_name != 'id':
@@ -52,12 +52,12 @@ def fix_database():
                     print(f"✅ Added column: {col_name}")
                 except Exception as e:
                     print(f"⚠️ Could not add {col_name}: {e}")
-        
+
         # Verify after additions
         cursor.execute("PRAGMA table_info(predictions)")
         updated_columns = [col[1] for col in cursor.fetchall()]
         print(f"\nUpdated columns: {updated_columns}")
-        
+
     else:
         # Create fresh table
         print("\nCreating new predictions table...")
@@ -83,7 +83,7 @@ def fix_database():
             )
         ''')
         print("✅ Created new predictions table")
-    
+
     # Create training_data table
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS training_data (
@@ -99,7 +99,7 @@ def fix_database():
         )
     ''')
     print("✅ training_data table ready")
-    
+
     # Create model_versions table
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS model_versions (
@@ -116,7 +116,7 @@ def fix_database():
         )
     ''')
     print("✅ model_versions table ready")
-    
+
     # Create retraining_log table
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS retraining_log (
@@ -130,18 +130,18 @@ def fix_database():
         )
     ''')
     print("✅ retraining_log table ready")
-    
+
     conn.commit()
-    
+
     # Final verification
     cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
     tables = cursor.fetchall()
     print(f"\n✅ All tables: {[t[0] for t in tables]}")
-    
+
     cursor.execute("PRAGMA table_info(predictions)")
     final_columns = [col[1] for col in cursor.fetchall()]
     print(f"✅ Predictions table columns: {final_columns}")
-    
+
     conn.close()
     print("\n" + "="*60)
     print("✅ DATABASE FIXED SUCCESSFULLY!")
